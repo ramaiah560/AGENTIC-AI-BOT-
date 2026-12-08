@@ -1,0 +1,90 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1" />
+<title>Agentic AI Chatbot</title>
+<style>
+  :root { --bg:#0f1115; --panel:#171a21; --muted:#8b93a7; --text:#e8ebf2; --accent:#7c9cff; --tool:#1e2330; --border:#262b38; }
+  * { box-sizing: border-box; }
+  body { margin:0; font:15px/1.55 system-ui, -apple-system, Segoe UI, Roboto, sans-serif; background:var(--bg); color:var(--text); display:flex; flex-direction:column; height:100vh; }
+  header { padding:14px 20px; border-bottom:1px solid var(--border); display:flex; justify-content:space-between; align-items:center; }
+  header h1 { font-size:16px; margin:0; font-weight:600; display:flex; align-items:center; gap:10px; }
+  .badge { font-size:12px; font-weight:500; color:var(--muted); background:var(--panel); border:1px solid var(--border); border-radius:999px; padding:2px 10px; }
+  header button { background:none; border:1px solid var(--border); color:var(--muted); border-radius:8px; padding:6px 10px; cursor:pointer; }
+  #log { flex:1; overflow-y:auto; padding:20px; max-width:860px; width:100%; margin:0 auto; }
+  .msg { margin:0 0 16px; white-space:pre-wrap; }
+  .user { background:var(--accent); color:#0b0d12; padding:10px 14px; border-radius:14px 14px 4px 14px; margin-left:auto; max-width:75%; width:fit-content; }
+  .bot { background:var(--panel); padding:12px 14px; border-radius:14px 14px 14px 4px; max-width:85%; border:1px solid var(--border); }
+  details { background:var(--tool); border:1px solid var(--border); border-radius:10px; padding:6px 10px; margin:0 0 8px; font-size:13px; color:var(--muted); max-width:85%; }
+  details pre { white-space:pre-wrap; word-break:break-word; margin:6px 0 0; color:var(--text); }
+  .err { color:#ff8a8a; }
+  form { display:flex; gap:10px; padding:14px 20px; border-top:1px solid var(--border); max-width:860px; width:100%; margin:0 auto; }
+  textarea { flex:1; resize:none; background:var(--panel); color:var(--text); border:1px solid var(--border); border-radius:12px; padding:10px 12px; font:inherit; height:48px; }
+  form button { background:var(--accent); border:none; color:#0b0d12; font-weight:600; border-radius:12px; padding:0 18px; cursor:pointer; }
+  form button:disabled { opacity:.5; cursor:default; }
+</style>
+</head>
+<body>
+<header><h1>Agentic AI Chatbot <span id="badge" class="badge">loading…</span></h1><button id="reset">New chat</button></header>
+<div id="log"></div>
+<form id="form">
+  <textarea id="input" placeholder="Ask anything… (Enter to send, Shift+Enter for newline)"></textarea>
+  <button id="send">Send</button>
+</form>
+<script>
+const log = document.getElementById("log");
+const input = document.getElementById("input");
+const send = document.getElementById("send");
+const badge = document.getElementById("badge");
+let sessionId = crypto.randomUUID();
+const userId = localStorage.getItem("uid") || (() => { const u = crypto.randomUUID(); try { localStorage.setItem("uid", u); } catch {} return u; })();
+
+fetch("/health").then(r => r.json()).then(h => {
+  badge.textContent = (h.provider || "llm") + " · " + (h.model || "default");
+}).catch(() => { badge.textContent = "offline"; });
+
+function add(cls, text) { const d = document.createElement("div"); d.className = "msg " + cls; d.textContent = text; log.appendChild(d); log.scrollTop = log.scrollHeight; return d; }
+function addStep(summary, body) {
+  const d = document.createElement("details");
+  const s = document.createElement("summary"); s.textContent = summary;
+  const p = document.createElement("pre"); p.textContent = body;
+  d.append(s, p); log.appendChild(d); log.scrollTop = log.scrollHeight;
+}
+
+async function ask(message) {
+  add("user", message); send.disabled = true;
+  try {
+    const res = await fetch("/api/chat/stream", { method: "POST", headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ message, session_id: sessionId, user_id: userId }) });
+    if (!res.ok) {
+      const errText = await res.text();
+      add("bot err", "HTTP " + res.status + ": " + errText);
+      return;
+    }
+    const reader = res.body.getReader(); const dec = new TextDecoder(); let buf = "";
+    while (true) {
+      const { value, done } = await reader.read(); if (done) break;
+      buf += dec.decode(value, { stream: true });
+      let i;
+      while ((i = buf.indexOf("\n\n")) >= 0) {
+        const raw = buf.slice(0, i); buf = buf.slice(i + 2);
+        const type = (raw.match(/^event: (.*)$/m) || [])[1];
+        const data = JSON.parse((raw.match(/^data: (.*)$/m) || [, "{}"])[1]);
+        if (type === "thought") addStep("💭 Thinking (step " + data.step + ")", data.text);
+        else if (type === "tool_call") addStep("🔧 " + data.name, JSON.stringify(data.input, null, 2));
+        else if (type === "tool_result") addStep((data.is_error ? "⚠️ " : "✅ ") + data.name + " result", data.output);
+        else if (type === "final") add("bot", data.text);
+        else if (type === "error") add("bot err", "Error: " + data.message);
+      }
+    }
+  } catch (e) { add("bot err", "Network error: " + e.message); }
+  send.disabled = false; input.focus();
+}
+
+document.getElementById("form").onsubmit = (e) => { e.preventDefault(); const m = input.value.trim(); if (m) { input.value = ""; ask(m); } };
+input.onkeydown = (e) => { if (e.key === "Enter" && !e.shiftKey) { e.preventDefault(); document.getElementById("form").requestSubmit(); } };
+document.getElementById("reset").onclick = async () => { await fetch("/api/sessions/" + sessionId, { method: "DELETE" }); sessionId = crypto.randomUUID(); log.innerHTML = ""; };
+</script>
+</body>
+</html>
